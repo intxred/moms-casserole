@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#E10600">
+<meta name="robots" content="noindex"><title>My order | Mom's Casserole</title><meta name="description" content="Homemade lasagna, baked to order and delivered warm.">
+<link rel="icon" href="/img/icon.png"><link rel="apple-touch-icon" href="/img/icon.png"><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top"><div class="wrap"><nav></nav><div class="title"><p class="script yellow" id="sub">My order</p><h1 class="up" id="h1">One moment</h1></div></div></header><main><div class="wrap"><p class="err" id="err" role="alert" hidden></p></div><div id="body" hidden><div class="wrap two flip" id="pay" hidden><div class="box sun"><img class="qr" id="qr" alt="GCash QR code"><p id="noqr" hidden>We’ll send the payment details in the chat below.</p><p class="big center" id="amount"></p></div><form class="box" id="ref"><h2 class="up">Scan to pay</h2><ol class="steps"><li>Open GCash or your bank app and scan the QR.</li><li>Send the exact total.</li><li>Type the reference number from your receipt.</li></ol><label>Reference number<input name="ref" maxlength="40" autocomplete="off" required></label><button class="btn wide">I’ve paid</button><p>We check every payment ourselves before cooking.</p></form></div>
+<div class="wrap two flip"><section class="box dark" id="status"></section><section class="box"><h2 class="up">Chat with us</h2><div class="chat" id="chat" role="log" aria-live="polite" tabindex="0" aria-label="Messages"></div><form class="send" id="send"><input name="text" maxlength="1000" placeholder="Type a message..." aria-label="Type a message" autocomplete="off"><button class="btn k">Send</button></form></section></div></div></main><footer></footer>
+<script type="module" src="/order.js"></script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+{
+  "name": "moms-casserole",
+  "version": "9.0.0",
+  "private": true,
+  "scripts": { "deploy": "wrangler deploy", "dev": "wrangler dev" },
+  "devDependencies": { "wrangler": "^4.170.0" }
+}
