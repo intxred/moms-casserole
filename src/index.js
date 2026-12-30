@@ -195,7 +195,13 @@ async function onMessenger(ev, ctx, S) {
 async function graph(pathname, method, token, secret) {
   let r; try { r = await fetch(`${GRAPH()}/${pathname}${pathname.includes('?') ? '&' : '?'}appsecret_proof=${hmac(secret, token)}`, { method, signal: AbortSignal.timeout(12_000), headers: { authorization: `Bearer ${token}` } }); } catch { throw new Oops(502, 'Could not reach Facebook. Please try again.'); }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok || j.error) throw new Oops(400, 'Facebook said: ' + (j.error?.message || `error ${r.status}`));
+  if (!r.ok || j.error) {
+    const msg = j.error?.message || `error ${r.status}`, c = j.error?.code, e = new Oops(400, 'Facebook said: ' + msg);
+    if (/appsecret_proof/i.test(msg)) e.message = 'The App secret does not match this token. Copy it again from App settings > Basic, from the same app that made the token.';
+    else if (c === 190) e.message = 'Facebook does not accept that Page access token. Click Generate again in Meta and paste the new one.';
+    else e.noPermission = c === 10 || c === 3 || (c >= 200 && c <= 299) || (c === 100 && /permission|pages_/i.test(msg)); // the key is real, it just may not do this one thing
+    throw e;
+  }
   return j;
 }
 
@@ -358,8 +364,11 @@ async function api(req, url, ctx) {
       if (GET) return send({ saved: Boolean(S.page_token && S.app_secret), name: S.page_name || '', seen: Number(S.webhook_seen || 0), staff: (await get('SELECT COUNT(*) n FROM staff')).n, staffCode: S.staff_code, verifyToken: S.verify_token });
       const b = await json(req), token = clean(b.token, 600).replace(/\s/g, '') || S.page_token, secret = clean(b.secret, 100).replace(/\s/g, '') || S.app_secret;
       if (!token || !secret) throw new Oops(400, 'Paste both the Page access token and the App secret.');
-      const me = await graph('me?fields=name', 'GET', token, secret); await graph('me/subscribed_apps?subscribed_fields=messages', 'POST', token, secret);
-      await DB.batch([putSetting('page_token', token), putSetting('app_secret', secret), putSetting('page_name', clean(me.name, 100)), st('DELETE FROM pause')]); ctx.waitUntil(flush()); return send({ name: me.name });
+      // Messenger tokens often may not read the page name or subscribe the page. That is fine: only wrong keys should stop us.
+      let name = '', subscribed = true;
+      try { name = (await graph('me?fields=name', 'GET', token, secret)).name || ''; } catch (e) { if (!e.noPermission) throw e; }
+      try { await graph('me/subscribed_apps?subscribed_fields=messages', 'POST', token, secret); } catch (e) { if (!e.noPermission) throw e; subscribed = false; }
+      await DB.batch([putSetting('page_token', token), putSetting('app_secret', secret), putSetting('page_name', clean(name, 100)), st('DELETE FROM pause')]); ctx.waitUntil(flush()); return send({ name, subscribed });
     }
     if (POST && p === '/api/admin/messenger/test') {
       await json(req); const S = await settings(); if (!S.page_token) throw new Oops(400, 'Connect your page first.');
