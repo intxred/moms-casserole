@@ -37,9 +37,22 @@ const FIRST_MENU = [
   ['buffalo-wings', 'Chicken wings', 'Buffalo Wings', 'Hot, sticky, crispy'], ['garlic-butter-wings', 'Chicken wings', 'Garlic Butter Wings', 'Crisp and buttery'],
   ['combo-box', 'Combo box', 'Lasagna + Wings Box', 'Half and half, for sharing'],
 ];
+// Upgrades for sites that already have orders. Each one runs once.
+const UPGRADES = [[2, [
+  'ALTER TABLE outbox ADD COLUMN quick TEXT',
+  'CREATE TABLE IF NOT EXISTS focus(psid TEXT PRIMARY KEY, order_id INTEGER, last_msg INTEGER DEFAULT 0, at INTEGER DEFAULT 0, pending TEXT)', // who each staff member is chatting with
+  "CREATE TRIGGER IF NOT EXISTS rev_del AFTER DELETE ON orders BEGIN UPDATE settings SET v=CAST(v AS INTEGER)+1 WHERE k='rev'; END",
+]]];
+const version = async () => { try { return Number((await get("SELECT v FROM settings WHERE k='schema'"))?.v || 0); } catch { return 0; } };
 let ready;
 async function setup() {
-  try { if (await get("SELECT v FROM settings WHERE k='schema'")) return; } catch { /* brand new database */ }
+  let v = await version(); if (!v) { await firstSetup(); v = 1; }
+  for (const [n, sql] of UPGRADES) if (v < n) {
+    try { await DB.batch([...sql.map((x) => DB.prepare(x)), st("UPDATE settings SET v=? WHERE k='schema'", String(n))]); }
+    catch (e) { if ((await version()) < n) throw e; } // another visit finished the same upgrade first
+  }
+}
+async function firstSetup() {
   await DB.batch(SCHEMA.map((s) => DB.prepare(s)));
   await DB.batch([
     ...FIRST_MENU.map((m, i) => st('INSERT OR IGNORE INTO menu(id,section,name,descr,img,sort) VALUES(?,?,?,?,?,?)', m[0], m[1], m[2], m[3], `/img/${m[0]}.jpg`, i)),
@@ -120,7 +133,8 @@ async function createOrder(b, ctx) {
     ]);
   } catch (e) { const again = await get('SELECT token FROM orders WHERE client_ref=?', clientRef); if (again) return again.token; throw e; }
   const { id } = await get('SELECT id FROM orders WHERE token=?', token);
-  await notify(ctx, id, `NEW ORDER ${code(id)}\n${b.pay === 'cod' ? 'CASH ON DELIVERY' : 'GCASH / QR (not paid yet)'}\n\n${L.map(({ m, qty }) => `${qty} x ${m.name}`).join('\n')}\nTotal: ${peso(total)}\n\n${name}, ${mobile}\n${address}\nFor: ${when.replace('T', ' ')}${note ? `\nNote: ${note}` : ''}\n\nReply to this message to chat with the customer.`);
+  const fresh = { id, name, status: 'received', pay_status: b.pay === 'cod' ? 'cash' : 'unpaid' };
+  await notify(ctx, id, `${dot(id)} NEW ORDER ${code(id)}\n${b.pay === 'cod' ? 'CASH ON DELIVERY' : 'GCASH / QR (not paid yet)'}\n\n${L.map(({ m, qty }) => `${qty} x ${m.name}`).join('\n')}\nTotal: ${peso(total)}\n\n${name}, ${mobile}\n${address}\nFor: ${when.replace('T', ' ')}${note ? `\nNote: ${note}` : ''}`, steps(fresh));
   return token;
 }
 async function setStatus(o, status) {
@@ -133,13 +147,20 @@ async function markPaid(o) {
 
 // ---------- Messenger relay ----------
 const GRAPH = () => ENV.GRAPH_URL || 'https://graph.facebook.com/v24.0';
-async function notify(ctx, orderId, text, except = '') {
-  const m = await run('INSERT INTO outbox(psid,order_id,text,created_at) SELECT psid,?,?,? FROM staff WHERE psid<>?', orderId, text.slice(0, 1900), Date.now(), except);
+async function notify(ctx, orderId, text, quick = [], except = '') {
+  const m = await run('INSERT INTO outbox(psid,order_id,text,quick,created_at) SELECT psid,?,?,?,? FROM staff WHERE psid<>?', orderId, text.slice(0, 1900), JSON.stringify(quick), Date.now(), except);
   if (m.changes) ctx.waitUntil(flush());
 }
-async function botSay(ctx, psid, text) { await run('INSERT INTO outbox(psid,text,created_at) VALUES(?,?,?)', psid, text, Date.now()); ctx.waitUntil(flush()); }
-async function graphSend(token, psid, text) {
-  const r = await fetch(`${GRAPH()}/me/messages`, { method: 'POST', signal: AbortSignal.timeout(12_000), headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message: { text } }) });
+async function botSay(ctx, psid, text, quick = [], orderId = null) { await run('INSERT INTO outbox(psid,order_id,text,quick,created_at) VALUES(?,?,?,?,?)', psid, orderId, text.slice(0, 1900), JSON.stringify(quick), Date.now()); ctx.waitUntil(flush()); }
+// Buttons under a message. Facebook allows 20 letters each.
+const btn = (title, payload) => ({ content_type: 'text', title: [...title].slice(0, 20).join(''), payload });
+const DOTS = ['🔴', '🟡', '🟢', '🔵', '🟣', '🟠', '🟤'], dot = (id) => DOTS[id % DOTS.length], first = (o) => o.name.split(/\s+/)[0];
+const tagOf = (o) => `${dot(o.id)} ${code(o.id)} ${o.name}`;
+const chatBtn = (o) => btn(`${dot(o.id)} ${first(o)}`, `to:${o.id}`), replyBtn = (o) => btn(`💬 Reply to ${first(o)}`, `to:${o.id}`);
+const NEXT = { received: ['✅ Confirm', 'confirmed'], confirmed: ['🔥 In the oven', 'cooking'], cooking: ['🛵 On the way', 'on_the_way'], on_the_way: ['🏠 Delivered', 'delivered'] };
+const steps = (o) => [...(o.pay_status === 'checking' ? [btn('💰 Paid', `pd:${o.id}`)] : []), ...(NEXT[o.status] ? [btn(NEXT[o.status][0], `st:${o.id}:${NEXT[o.status][1]}`)] : []), replyBtn(o)];
+async function graphSend(token, psid, text, quick = []) {
+  const r = await fetch(`${GRAPH()}/me/messages`, { method: 'POST', signal: AbortSignal.timeout(12_000), headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message: quick.length ? { text, quick_replies: quick.slice(0, 13) } : { text } }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new Error(j.error?.message || `Facebook error ${r.status}`);
   return j.message_id;
@@ -151,7 +172,7 @@ async function flush() {
     if (blocked.has(m.psid)) continue;
     if (!(await run("UPDATE outbox SET state='sending', claimed=? WHERE id=? AND state='waiting'", Date.now(), m.id)).changes) continue; // another visit is already sending it
     try {
-      const mid = await graphSend(S.page_token, m.psid, m.text);
+      const mid = await graphSend(S.page_token, m.psid, m.text, JSON.parse(m.quick || '[]'));
       await DB.batch([st("UPDATE outbox SET state='sent', error=NULL WHERE id=?", m.id), st('DELETE FROM pause WHERE psid=?', m.psid), ...(mid && m.order_id ? [st('INSERT OR REPLACE INTO relay VALUES(?,?)', mid, m.order_id)] : [])]);
     } catch (e) { // wait longer after each failure, up to 30 minutes
       blocked.add(m.psid); const n = ((await get('SELECT n FROM pause WHERE psid=?', m.psid))?.n || 0) + 1;
@@ -160,7 +181,19 @@ async function flush() {
   }
 }
 const COMMANDS = { '/confirm': 'confirmed', '/cook': 'cooking', '/way': 'on_the_way', '/done': 'delivered', '/cancel': 'cancelled' };
-const HELP = 'How to use:\n1. Reply to an order message to chat with that customer.\n2. Or start with the order number: MC-1001 Hello!\n\nReply with a shortcut to update the order:\n/confirm /paid /cook /way /done /cancel\n\nSend "orders" to see active orders.\nSend "open" every morning so Facebook keeps delivering your alerts.';
+const HELP = 'How to use:\n1. Tap “Reply to ...” under a message. Then everything you type goes to that customer.\n2. Type an order number, like 1003, to switch to that customer.\n3. If I’m not sure who a message is for, I’ll ask before sending.\n\nTap the buttons to move an order along, or type /confirm /paid /cook /way /done /cancel\n\nSend "orders" to see active orders, "exit" to stop chatting.\nSend "open" every morning so Facebook keeps delivering your alerts.';
+const lastMsg = async () => (await get('SELECT COALESCE(MAX(id),0) n FROM messages')).n;
+async function setFocus(psid, orderId) { await run("INSERT INTO focus(psid,order_id,last_msg,at,pending) VALUES(?,?,?,?,NULL) ON CONFLICT(psid) DO UPDATE SET order_id=excluded.order_id, last_msg=excluded.last_msg, at=excluded.at, pending=NULL", psid, orderId, await lastMsg(), Date.now()); }
+const activeOrders = () => all("SELECT * FROM orders WHERE status NOT IN ('delivered','cancelled') ORDER BY id DESC LIMIT 12");
+async function toCustomer(ctx, psid, o, body, mid) {
+  await DB.batch([sayStmt(o.id, 'shop', body), ...(mid ? [st('INSERT OR REPLACE INTO relay VALUES(?,?)', mid, o.id)] : [])]);
+  await notify(ctx, o.id, `${tagOf(o)}\n(a teammate replied) ${body}`, [], psid);
+}
+async function openChat(ctx, psid, o) { // switch to one customer and show the last few messages
+  const recent = (await all("SELECT sender,text FROM messages WHERE order_id=? AND sender<>'system' ORDER BY id DESC LIMIT 6", o.id)).reverse();
+  await setFocus(psid, o.id);
+  return botSay(ctx, psid, `Now chatting with ${tagOf(o)}\n${recent.length ? '\n' + recent.map((m) => `${m.sender === 'shop' ? 'You' : first(o)}: ${m.text.slice(0, 200)}`).join('\n') + '\n' : ''}\nEverything you type goes to ${first(o)}.`, steps(o).slice(0, -1), o.id);
+}
 async function onMessenger(ev, ctx, S) {
   const psid = ev.sender?.id, msg = ev.message;
   if (!psid || !msg?.mid || msg.is_echo) return;
@@ -174,23 +207,50 @@ async function onMessenger(ev, ctx, S) {
   }
   if (!linked) return; // never show orders to anyone who is not staff
   await run('DELETE FROM pause WHERE psid=?', psid); // they just wrote to us, so Facebook allows alerts again
-  if (/^unlink$/i.test(text)) { await DB.batch([st("DELETE FROM outbox WHERE psid=? AND state='waiting'", psid), st('DELETE FROM staff WHERE psid=?', psid)]); return; }
+  if (/^unlink$/i.test(text)) { await DB.batch([st("DELETE FROM outbox WHERE psid=? AND state='waiting'", psid), st('DELETE FROM staff WHERE psid=?', psid), st('DELETE FROM focus WHERE psid=?', psid)]); return; }
   if (/^(open|help|\/help)$/i.test(text)) return botSay(ctx, psid, /^open$/i.test(text) ? 'Good to go. Order alerts are on.' : HELP);
   if (/^\/?orders$/i.test(text)) {
     const list = await all("SELECT * FROM orders WHERE status NOT IN ('delivered','cancelled') ORDER BY id DESC LIMIT 15");
-    return botSay(ctx, psid, list.length ? list.map((o) => `${code(o.id)} ${o.name}, ${peso(o.total)}, ${STATUS[o.status]?.[0] || 'New'}, ${o.pay === 'cod' ? 'cash' : o.pay_status}`).join('\n') : 'No active orders.');
+    return botSay(ctx, psid, list.length ? list.map((o) => `${tagOf(o)}\n    ${peso(o.total)}, ${STATUS[o.status]?.[0] || 'New'}, ${o.pay === 'cod' ? 'cash' : o.pay_status}`).join('\n') + '\n\nTap a customer to chat:' : 'No active orders.', list.slice(0, 13).map(chatBtn));
   }
+  if (/^exit$/i.test(text)) { await run('DELETE FROM focus WHERE psid=?', psid); return botSay(ctx, psid, 'OK. You’re not chatting with anyone now.'); }
+
+  // a button was tapped
+  const tap = /^(to|pd|st):(\d{1,9})(?::([a-z_]+))?$/.exec(msg.quick_reply?.payload || '');
+  if (tap) {
+    const o = await orderById(Number(tap[2])); if (!o) return botSay(ctx, psid, 'That order was deleted.');
+    if (tap[1] === 'pd') { if (o.pay === 'cod') return botSay(ctx, psid, `${tagOf(o)} is cash on delivery.`); await markPaid(o); const n = await orderById(o.id); return botSay(ctx, psid, `${tagOf(o)}\nMarked as paid.`, steps(n), o.id); }
+    if (tap[1] === 'st') { await setStatus(o, tap[3]); const n = await orderById(o.id); return botSay(ctx, psid, `${tagOf(o)}\nNow: ${STATUS[n.status][0]}`, steps(n), o.id); }
+    const f = await get('SELECT pending FROM focus WHERE psid=?', psid);
+    if (f?.pending) { await setFocus(psid, o.id); await toCustomer(ctx, psid, o, f.pending); return botSay(ctx, psid, `Sent to ${tagOf(o)}. Keep typing to chat with ${first(o)}.`, [], o.id); }
+    return openChat(ctx, psid, o);
+  }
+  const only = text.match(/^(?:MC-?)?(\d{4,9})$/i); // just an order number: switch to that customer
+  if (only) { const o = await orderById(Number(only[1]) - 1000); if (o) return openChat(ctx, psid, o); }
+
   let body = text, order; const tag = text.match(/^MC-?(\d{4,9})\b[:,]?\s*/i);
   if (tag) { order = await orderById(Number(tag[1]) - 1000); body = text.slice(tag[0].length); }
   else if (msg.reply_to?.mid) { const r = await get('SELECT order_id FROM relay WHERE mid=?', msg.reply_to.mid); if (r) order = await orderById(r.order_id); }
-  if (!order) return botSay(ctx, psid, 'Not sent. I don’t know which order this is for.\nReply to an order message, or start with the number, like: MC-1001 Hello!');
-  if (!body) return botSay(ctx, psid, `Not sent to ${code(order.id)}. Only text works here for now.`);
+  if (!order && !tag) { // plain message: use the open chat, unless someone else wrote in the meantime
+    const f = await get('SELECT * FROM focus WHERE psid=?', psid);
+    if (f?.order_id && f.at > Date.now() - 2 * 3600e3) {
+      const other = !text.startsWith('/') && await get("SELECT 1 x FROM messages WHERE id>? AND sender='customer' AND order_id<>? LIMIT 1", f.last_msg, f.order_id);
+      if (!other) order = await orderById(f.order_id);
+    }
+  }
+  if (!body) return botSay(ctx, psid, 'Not sent. Only text works here for now.');
+  if (!order) {
+    const list = await activeOrders();
+    if (!list.length) return botSay(ctx, psid, 'Not sent. There are no active orders right now.');
+    if (tag || body.startsWith('/')) return botSay(ctx, psid, 'Which order? Tap one, then try again.', list.map(chatBtn));
+    await run("INSERT INTO focus(psid,pending) VALUES(?,?) ON CONFLICT(psid) DO UPDATE SET pending=excluded.pending", psid, body);
+    return botSay(ctx, psid, `Not sent yet. Who is this for?\n\n“${body.slice(0, 300)}”`, list.map(chatBtn));
+  }
   const cmd = body.toLowerCase();
-  if (cmd === '/paid') { if (order.pay === 'cod') return botSay(ctx, psid, `${code(order.id)} is cash on delivery.`); await markPaid(order); return botSay(ctx, psid, `${code(order.id)} marked as paid.`); }
-  if (Object.hasOwn(COMMANDS, cmd)) { await setStatus(order, COMMANDS[cmd]); return botSay(ctx, psid, `${code(order.id)} is now: ${STATUS[COMMANDS[cmd]][0]}`); }
+  if (cmd === '/paid') { if (order.pay === 'cod') return botSay(ctx, psid, `${code(order.id)} is cash on delivery.`); await markPaid(order); return botSay(ctx, psid, `${tagOf(order)}\nMarked as paid.`, steps(await orderById(order.id)), order.id); }
+  if (Object.hasOwn(COMMANDS, cmd)) { await setStatus(order, COMMANDS[cmd]); return botSay(ctx, psid, `${tagOf(order)}\nNow: ${STATUS[COMMANDS[cmd]][0]}`, steps(await orderById(order.id)), order.id); }
   if (body.startsWith('/')) return botSay(ctx, psid, 'I don’t know that shortcut. Send "help" to see them.');
-  await DB.batch([sayStmt(order.id, 'shop', body), st('INSERT OR REPLACE INTO relay VALUES(?,?)', msg.mid, order.id)]);
-  await notify(ctx, order.id, `${code(order.id)} (a teammate replied): ${body}`, psid);
+  await toCustomer(ctx, psid, order, body, msg.mid); await setFocus(psid, order.id);
 }
 async function graph(pathname, method, token, secret) {
   let r; try { r = await fetch(`${GRAPH()}/${pathname}${pathname.includes('?') ? '&' : '?'}appsecret_proof=${hmac(secret, token)}`, { method, signal: AbortSignal.timeout(12_000), headers: { authorization: `Bearer ${token}` } }); } catch { throw new Oops(502, 'Could not reach Facebook. Please try again.'); }
@@ -248,7 +308,7 @@ const TABLES = {
 const PRIVATE = "('pw','rev','schema')"; // these stay with each site
 async function restore(b) {
   if (b?.app !== 'moms-casserole' || b.v !== 2 || Object.keys(TABLES).some((t) => !Array.isArray(b.tables?.[t]))) throw new Oops(400, 'That is not a Mom’s Casserole backup.');
-  const work = ['items', 'messages', 'relay', 'outbox', 'orders', 'menu', 'staff'].map((t) => st(`DELETE FROM ${t}`)); work.push(st(`DELETE FROM settings WHERE k NOT IN ${PRIVATE}`));
+  const work = ['items', 'messages', 'relay', 'outbox', 'focus', 'orders', 'menu', 'staff'].map((t) => st(`DELETE FROM ${t}`)); work.push(st(`DELETE FROM settings WHERE k NOT IN ${PRIVATE}`));
   for (const [t, c] of Object.entries(TABLES)) {
     const cols = c.split(','), rows = b.tables[t].map((r) => cols.map((k) => (['string', 'number'].includes(typeof r?.[k]) ? r[k] : null)));
     for (let i = 0; i < rows.length; i += 200) work.push(st(`INSERT OR IGNORE INTO ${t}(${c}) SELECT ${cols.map((_, n) => `json_extract(value,'$[${n}]')`).join(',')} FROM json_each(?)${t === 'settings' ? ` WHERE json_extract(value,'$[0]') NOT IN ${PRIVATE}` : ''}`, JSON.stringify(rows.slice(i, i + 200))));
@@ -276,7 +336,7 @@ async function api(req, url, ctx) {
       const text = clean((await json(req)).text, 1000); if (!text) throw new Oops(400, 'Type a message first.');
       await limit('msg:' + o.id, 20, 300e3);
       const [r] = await DB.batch([sayStmt(o.id, 'customer', text), st('UPDATE orders SET admin_seen=0 WHERE id=?', o.id)]);
-      await notify(ctx, o.id, `${code(o.id)} ${o.name}:\n${text}`); return send({ id: r.meta.last_row_id });
+      await notify(ctx, o.id, `${tagOf(o)}\n${text}`, [replyBtn(o)]); return send({ id: r.meta.last_row_id });
     }
     if (POST && m[2] === 'ref') {
       const ref = clean((await json(req)).ref, 40).replace(/[\s-]/g, '').toUpperCase();
@@ -286,7 +346,7 @@ async function api(req, url, ctx) {
       await limit('ref:' + o.id, 8, 3600e3);
       const used = await get('SELECT id FROM orders WHERE ref=? AND id<>?', ref, o.id);
       await DB.batch([st("UPDATE orders SET ref=?, pay_status='checking', admin_seen=0 WHERE id=?", ref, o.id), sayStmt(o.id, 'system', `We got your reference number ${ref}. We’re checking your payment.`)]);
-      await notify(ctx, o.id, `${code(o.id)} says they PAID ${peso(o.total)}\nReference: ${ref}${used ? `\nWARNING: ${code(used.id)} already used this number.` : ''}\n\nCheck your own GCash or bank history first, then reply /paid`);
+      await notify(ctx, o.id, `${tagOf(o)}\nSays they PAID ${peso(o.total)}\nReference: ${ref}${used ? `\nWARNING: ${code(used.id)} already used this number.` : ''}\n\nCheck your own GCash or bank history first, then tap Paid.`, steps({ ...o, pay_status: 'checking' }));
       return send({ ok: true });
     }
   }
@@ -328,6 +388,10 @@ async function api(req, url, ctx) {
       const [orders, items, staff, wait, S] = await Promise.all([all('SELECT * FROM orders ORDER BY id DESC LIMIT 100'), all('SELECT order_id,name,price,qty FROM items WHERE order_id IN (SELECT id FROM orders ORDER BY id DESC LIMIT 100)'), get('SELECT COUNT(*) n FROM staff'), get("SELECT COUNT(*) n, MAX(error) error FROM outbox WHERE state='waiting'"), settings()]);
       const by = Map.groupBy(items, (i) => i.order_id);
       return send({ rev, orders: orders.map((o) => ({ id: o.id, ...publicOrder(o, (by.get(o.id) || []).map(({ name, price, qty }) => ({ name, price, qty })), Boolean(S.qr)), mobile: o.mobile, note: o.note, unread: !o.admin_seen, createdAt: o.created_at })), messenger: { on: Boolean(S.page_token && S.app_secret), staff: staff.n, waiting: wait.n, error: wait.error || '' } });
+    }
+    if (POST && (m = p.match(/^\/api\/admin\/orders\/(\d{1,9})\/delete$/))) { // removes the order, its chat and its unsent alerts for good
+      await json(req); const id = Number(m[1]); if (!(await orderById(id))) throw new Oops(404, 'That order was already deleted.');
+      await DB.batch([...['items', 'messages', 'relay', 'outbox', 'focus'].map((t) => st(`DELETE FROM ${t} WHERE order_id=?`, id)), st('DELETE FROM orders WHERE id=?', id)]); return send({ ok: true });
     }
     if ((m = p.match(/^\/api\/admin\/orders\/(\d{1,9})$/))) {
       const o = await orderById(Number(m[1])); if (!o) throw new Oops(404, 'Order not found.');

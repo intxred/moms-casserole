@@ -22,7 +22,7 @@ async function refresh() {
 }
 function drawList() {
   if (!list) return; const y = list.scrollTop, f = document.activeElement?.dataset?.id;
-  list.replaceChildren(...(orders.length ? orders.map((o) => el('button', { class: 'oitem', type: 'button', 'data-id': o.id, 'aria-current': String(o.id === open), onclick: () => { open = o.id; drawList(); drawDetail(); } }, o.unread && el('span', { class: 'new' }, 'New'), el('b', {}, o.code), el('br'), o.name, el('br'), `${peso(o.total)}, ${NAMES[o.status]}, ${PAY[o.payStatus]}`)) : [el('p', {}, 'No orders yet.')]));
+  list.replaceChildren(...(orders.length ? orders.map((o) => el('button', { class: 'oitem', type: 'button', 'data-id': o.id, 'aria-current': String(o.id === open), onclick: () => { open = o.id; drawList(); drawDetail(); if (innerWidth < 1001) detail.scrollIntoView({ behavior: 'smooth' }); } }, o.unread && el('span', { class: 'new' }, 'New'), el('b', {}, o.code), el('br'), o.name, el('br'), `${peso(o.total)}, ${NAMES[o.status]}, ${PAY[o.payStatus]}`)) : [el('p', {}, 'No orders yet.')]));
   list.scrollTop = y; if (f) list.querySelector(`[data-id="${f}"]`)?.focus();
 }
 let chat, info, chatKey = '';
@@ -37,7 +37,8 @@ const act = (b) => run(async () => { await api('/api/admin/orders/' + open, b); 
 async function loadChat() {
   const o = orders.find((x) => x.id === open); if (!o || !info) return;
   info.replaceChildren(el('h2', {}, `${o.code}: ${o.name}`), el('p', {}, o.mobile, el('br'), o.address, el('br'), 'For: ' + o.deliverAt.replace('T', ' '), o.note && el('br'), o.note && 'Note: ' + o.note), el('p', {}, o.items.map((i) => `${i.qty} x ${i.name}`).join(', '), el('br'), el('strong', {}, `Total ${peso(o.total)}, ${PAY[o.payStatus]}`), o.ref && el('br'), o.ref && 'Reference: ' + o.ref),
-    el('div', { class: 'acts' }, o.pay === 'gcash' && o.payStatus !== 'paid' && el('button', { class: 'btn y', type: 'button', onclick: () => act({ paid: true }) }, 'Payment is in my GCash'), ST.map(([k, t]) => el('button', { class: 'btn ' + (k === 'cancelled' ? '' : 'k'), type: 'button', disabled: o.status === k, onclick: () => { if (k !== 'cancelled' || confirm(`Cancel ${o.code}?`)) act({ status: k }); } }, t))));
+    el('div', { class: 'acts' }, o.pay === 'gcash' && o.payStatus !== 'paid' && el('button', { class: 'btn y', type: 'button', onclick: () => act({ paid: true }) }, 'Payment is in my GCash'), ST.map(([k, t]) => el('button', { class: 'btn ' + (k === 'cancelled' ? '' : 'k'), type: 'button', disabled: o.status === k, onclick: () => { if (k !== 'cancelled' || confirm(`Cancel ${o.code}?`)) act({ status: k }); } }, t)),
+      el('button', { class: 'link', type: 'button', onclick: () => { if (confirm(`Delete ${o.code} from ${o.name}? The order and its chat will be gone for good.`)) run(async () => { await api(`/api/admin/orders/${o.id}/delete`, {}); open = null; await refresh(); drawDetail(); toast(`${o.code} deleted.`); }); } }, 'Delete order')));
   const id = open, r = await run(() => api('/api/admin/orders/' + id)); if (!r || id !== open) return;
   const key = r.messages.length + ':' + (r.messages.at(-1)?.id || 0); if (key === chatKey) return; chatKey = key;
   chat.replaceChildren(...r.messages.map((m) => el('div', { class: 'bub ' + (m.sender === 'shop' ? 'me' : m.sender) }, m.text))); chat.scrollTop = chat.scrollHeight;
